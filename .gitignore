@@ -1,0 +1,9 @@
+# Artefacts de build, journaux d'événements Spark et données générées
+tp4-spark/target/
+deploy/*.jar
+evenements/
+.metals/
+.bloop/
+.bsp/
+.vscode/
+*.pdf

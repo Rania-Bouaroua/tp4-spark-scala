@@ -1,0 +1,53 @@
+    // ---- 8. API typée (Dataset), puis RDD ---------------------------------------
+    val longs: Dataset[LongTrajet] = enrichis
+      .select("conducteur", "ville", "distance_km", "conso_reelle")
+      .as[LongTrajet]
+      .filter(t => t.distance_km > 400)       // une fonction Scala, typée
+
+    etape("8a bilan des conducteurs (Dataset)") {
+      longs
+        .groupByKey(_.conducteur)
+        .mapGroups { (conducteur, trajets) =>
+          val liste = trajets.toSeq
+          BilanConducteur(conducteur, liste.size, liste.map(_.distance_km).sum,
+            liste.map(_.conso_reelle).sum / liste.size)
+        }
+        .filter(_.nb_longs_trajets >= 5)
+        .toDF()
+        .writeTo("lake.gold.bilan_conducteurs").using("iceberg").createOrReplace()
+    }
+
+    etape("8b longs trajets par ville (RDD)") {
+      longs.rdd
+        .map(t => (t.ville, 1))
+        .reduceByKey(_ + _)
+        .sortBy(_._2, ascending = false)
+        .collect()
+        .foreach { case (ville, nb) => println(f"   $ville%-12s $nb%7d") }
+    }
+
+    // ---- 9. Fonction utilisateur (UDF) et Spark SQL -----------------------------
+    val profil = udf((ecart: Double) =>
+      if (ecart > 20) "gourmand" else if (ecart < 0) "sobre" else "conforme")
+    spark.udf.register("profil", profil)
+    enrichis.createOrReplaceTempView("trajets")
+
+    etape("9 profils de conduite (UDF et SQL)") {
+      spark.sql("""
+        SELECT origine, profil(ecart_pct) AS profil, COUNT(*) AS nb_trajets,
+               ROUND(AVG(conso_reelle), 2) AS conso_moyenne,
+               ROUND(AVG(vitesse_kmh), 1) AS vitesse_moyenne
+        FROM trajets
+        WHERE moment <> 'nuit'
+        GROUP BY origine, profil(ecart_pct)
+        ORDER BY origine, nb_trajets DESC""").show(truncate = false)
+    }
+
+    // ---- 10. Exporter : un seul fichier CSV -------------------------------------
+    etape("10 export CSV pour le tableur") {
+      spark.table("lake.gold.conso_reelle_par_modele")
+        .coalesce(1)
+        .write.mode("overwrite").option("header", "true")
+        .csv("s3a://lakehouse/exports/conso_reelle_par_modele")
+    }
+

@@ -1,0 +1,71 @@
+    // ---- 4. Agréger : groupBy et agg --------------------------------------------
+    etape("4 consommation réelle par modèle") {
+      enrichis
+        .groupBy("nom", "annee", "origine")
+        .agg(
+          count(lit(1)).as("nb_trajets"),
+          approx_count_distinct("conducteur").as("nb_conducteurs"),
+          round(sum("distance_km")).cast("long").as("km"),
+          first("conso_annoncee").as("conso_annoncee"),
+          round(avg("conso_reelle"), 2).as("conso_reelle"),
+          round(avg("ecart_pct"), 1).as("ecart_pct"),
+          round(max("vitesse_kmh"), 1).as("vitesse_max"))
+        .filter($"nb_trajets" >= 1000)                // l'équivalent du HAVING de SQL
+        .orderBy(desc("ecart_pct"))
+        .writeTo("lake.gold.conso_reelle_par_modele").using("iceberg").createOrReplace()
+    }
+
+    // ---- 5. Tableau croisé : pivot ----------------------------------------------
+    etape("5 kilomètres par ville et type de route") {
+      enrichis
+        .groupBy("ville")
+        .pivot("type_route", Seq("urbain", "route", "autoroute"))  // 3 colonnes
+        .agg(round(sum("distance_km")).cast("long"))
+        .withColumnRenamed("urbain", "km_urbain")
+        .withColumnRenamed("route", "km_route")
+        .withColumnRenamed("autoroute", "km_autoroute")
+        .withColumn("km_total", $"km_urbain" + $"km_route" + $"km_autoroute")
+        .orderBy($"km_total".desc)
+        .writeTo("lake.gold.km_par_ville").using("iceberg").createOrReplace()
+    }
+
+    // ---- 6. Fenêtres : classement, mois précédent, cumul ------------------------
+    etape("6a trois modèles les plus utilisés par ville") {
+      val parVille = Window.partitionBy("ville").orderBy(desc("km"))
+      enrichis
+        .groupBy("ville", "nom", "annee")
+        .agg(round(sum("distance_km")).cast("long").as("km"))
+        .withColumn("rang", dense_rank().over(parVille))
+        .filter($"rang" <= 3)
+        .writeTo("lake.gold.top_modeles_par_ville").using("iceberg").createOrReplace()
+    }
+
+    etape("6b activité mensuelle et évolution") {
+      val chrono = Window.partitionBy("origine").orderBy("mois")
+      val cumul  = chrono.rowsBetween(Window.unboundedPreceding, Window.currentRow)
+      enrichis
+        .groupBy("origine", "mois")
+        .agg(count(lit(1)).as("nb_trajets"),
+          round(sum("distance_km")).cast("long").as("km"))
+        .withColumn("km_mois_precedent", lag("km", 1).over(chrono))
+        .withColumn("evolution_pct",
+          round(($"km" - $"km_mois_precedent") / $"km_mois_precedent" * 100, 1))
+        .withColumn("km_cumules", sum("km").over(cumul))
+        .writeTo("lake.gold.activite_mensuelle").using("iceberg")
+        .partitionedBy($"origine").createOrReplace()
+    }
+
+    // ---- 7. Fenêtre sur toutes les lignes : rotation des voitures ---------------
+    etape("7 rotation des voitures (fenêtre)") {
+      val parVoiture = Window.partitionBy("id_voiture").orderBy("debut")
+      enrichis
+        .withColumn("precedent", lag("debut", 1).over(parVoiture))
+        .withColumn("attente_h",
+          (unix_timestamp($"debut") - unix_timestamp($"precedent")) / 3600)
+        .groupBy("id_voiture", "nom", "annee")
+        .agg(count(lit(1)).as("nb_trajets"),
+          round(avg("attente_h"), 2).as("attente_moyenne_h"),
+          round(max("attente_h"), 1).as("attente_max_h"))
+        .writeTo("lake.gold.rotation_par_voiture").using("iceberg").createOrReplace()
+    }
+
